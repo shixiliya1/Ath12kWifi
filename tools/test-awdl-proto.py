@@ -118,6 +118,7 @@ for needle in (
     "#define NW_AWDL_DISCOVERY_BOOST_MS    3000u",
     "discovery_boost_until_ms",
     "awdl_hw_set_rx_filter(rt, 0);",
+    "memcmp(cfg.mac, rt->proto.self_mac, 6) != 0",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")

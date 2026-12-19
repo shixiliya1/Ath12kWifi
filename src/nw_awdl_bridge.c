@@ -1408,6 +1408,15 @@ static void awdl_apply_config_if_needed(void) {
     rt = NULL;
   }
 
+  /* Handle awdl0 SIOCSIFLLADDR privacy MAC rotation while runtime is active:
+   * tear down old p2p_wdev + proto state and fall through to re-create with cfg.mac. */
+  if (rt && cfg.have_mac && nw_p2p_mac_is_valid_unicast(cfg.mac) &&
+      memcmp(cfg.mac, rt->proto.self_mac, 6) != 0) {
+    awdl_destroy_runtime(rt);
+    rt = NULL;
+    lx_log(6, "awdl: runtime restarting for MAC rotation");
+  }
+
   uint64_t now_ms = lx_now_ms();
   if (!rt) {
     uint8_t mac[6];

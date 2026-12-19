@@ -84,10 +84,13 @@ static int transport_send(void *context, uint64_t owner, const void *bytes, size
 static void wake(void *context) { (void)context; }
 static int start(struct ieee80211_hw *hw) { assert(hw == expected_hw); starts++; return 0; }
 static void stop(struct ieee80211_hw *hw, bool suspend) { (void)suspend; assert(hw == expected_hw); stops++; }
+static unsigned p2p_vif_adds;
 static int add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) {
   assert(hw == expected_hw && (vif->type == NL80211_IFTYPE_STATION || vif->type == NL80211_IFTYPE_P2P_DEVICE));
-  if (vif->type == NL80211_IFTYPE_P2P_DEVICE)
+  if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
     memcpy(last_p2p_vif_addr, vif->addr, sizeof(last_p2p_vif_addr));
+    p2p_vif_adds++;
+  }
   interfaces++; return 0;
 }
 static void remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { (void)hw; (void)vif; assert(interfaces); interfaces--; }
@@ -2103,6 +2106,58 @@ static void awdl_hwdp_ba_session_regression(void) {
   nw_awdl_bridge_register_hw_dp(NULL, NULL);
 }
 
+static void awdl_mac_rotation_regression(void) {
+  /* Regression for awdl0 SIOCSIFLLADDR privacy MAC rotation:
+   * 1. Rotating MAC while AWDL is idle updates g_awdl_cfg.mac so the next enable uses it.
+   * 2. Rotating MAC while AWDL runtime is active tears down and recreates p2p_wdev + proto.self_mac.
+   * 3. Same MAC does NOT recreate p2p_wdev; multicast/zero MAC is rejected (-EINVAL). */
+  static const u8 mac_idle[6] = { 0x62u, 0x10u, 0x20u, 0x30u, 0x40u, 0x50u };
+  static const u8 mac_live[6] = { 0x9au, 0x61u, 0x72u, 0x83u, 0x94u, 0xa5u };
+  static const u8 mac_mcast[6] = { 0x03u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u };
+  static const u8 mac_zero[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, mac_mcast) == -EINVAL);
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, mac_zero) == -EINVAL);
+
+  /* 1. Rotate while idle, then enable -> p2p_wdev and proto.self_mac must adopt mac_idle. */
+  memset(last_p2p_vif_addr, 0, sizeof(last_p2p_vif_addr));
+  const unsigned adds0 = p2p_vif_adds;
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, mac_idle) == 0);
+  nw_mainline_run();
+  assert(p2p_vif_adds == adds0);
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  struct nw_wifi_awdl_status st;
+  nw_wifi_awdl_status_get(&st);
+  assert(st.enabled == 1u);
+  assert(memcmp(st.self_mac, mac_idle, 6) == 0);
+  assert(memcmp(last_p2p_vif_addr, mac_idle, 6) == 0);
+  assert(p2p_vif_adds == adds0 + 1u);
+
+  /* 2. Same MAC reconfigure while active must NOT recreate p2p_wdev. */
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, mac_idle) == 0);
+  nw_mainline_run();
+  assert(p2p_vif_adds == adds0 + 1u);
+
+  /* 3. Live MAC rotation while active must destroy & recreate runtime + p2p_wdev on mac_live. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, mac_live) == 0);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  nw_wifi_awdl_status_get(&st);
+  assert(st.enabled == 1u);
+  assert(memcmp(st.self_mac, mac_live, 6) == 0);
+  assert(memcmp(last_p2p_vif_addr, mac_live, 6) == 0);
+  assert(p2p_vif_adds == adds0 + 2u);
+
+  /* Clean teardown so final leak check passes with zero live allocations. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -2168,6 +2223,7 @@ int main(void) {
   awdl_cd88av_reo_restore_and_stream_coex_regression(dev);
   wifi_perf_cd88aw_regression(dev);
   awdl_hwdp_ba_session_regression();
+  awdl_mac_rotation_regression();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
