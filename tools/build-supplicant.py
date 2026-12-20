@@ -34,11 +34,12 @@ if args.target in ("ios", "macos"):
                                   text=True).strip()
     link = ["-target", "arm64e-apple-ios27.0" if args.target == "ios" else "arm64e-apple-macos27.0", "-isysroot", sdk]
     flags += link
-command = ["make", f"-j{args.jobs}", "wpa_supplicant", "V=1", f"CC={compiler}",
+command = ["make", f"-j{args.jobs}", "wpa_supplicant", "wpa_cli", "V=1", f"CC={compiler}",
            f"BUILDDIR={output}", f"EXTRA_CFLAGS={shlex.join(flags)}", f"LDFLAGS={shlex.join(link)}"]
 # Upstream shares this output between target-specific object directories.
 # Relink once even if the previously built product belongs to another target.
 (root / "out/wpa-src/wpa_supplicant/wpa_supplicant").unlink(missing_ok=True)
+(root / "out/wpa-src/wpa_supplicant/wpa_cli").unlink(missing_ok=True)
 with (output / "build.log").open("w") as log:
     result = subprocess.run(command, cwd=root / "out/wpa-src/wpa_supplicant", stdout=log, stderr=subprocess.STDOUT)
 if result.returncode:
@@ -48,6 +49,7 @@ if result.returncode:
 binary = output / "bin/wpa_supplicant"
 binary.parent.mkdir(exist_ok=True)
 shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_supplicant", binary)
+shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_cli", output / "bin/wpa_cli")
 (output / "report.json").write_text(json.dumps({
     "target": args.target, "built": True, "hardware_verified": False,
     "authentication_algorithms_modified": False,
