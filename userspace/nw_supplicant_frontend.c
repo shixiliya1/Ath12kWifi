@@ -258,7 +258,7 @@ int nw_supplicant_set_external_pmk(void *context, const uint8_t *bssid, const ui
   if (!supplicant || !supplicant->wpa || !bssid || !pmk || pmk_len != 32) return -1;
   wpa_sm_set_eapol(supplicant->wpa, NULL);
   wpa_sm_set_pmk(supplicant->wpa, pmk, pmk_len, NULL, bssid);
-  if (supplicant->eapol) eapol_sm_notify_eap_success(supplicant->eapol, TRUE);
+  if (supplicant->eapol) eapol_sm_notify_eap_success(supplicant->eapol, true);
   wpa_supplicant_req_auth_timeout(supplicant, 15, 0);
   return 0;
 }
