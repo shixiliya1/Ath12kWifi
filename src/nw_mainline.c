@@ -44,9 +44,12 @@ static u64 heard_at(unsigned long stamp) {
   return (u64)((s64)stamp + lead);
 }
 struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled;
-                   u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count; };
+                   u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count;
+                   u32 external_eap_akm; u8 rsn_ie[258]; u16 rsn_ie_len; };
 static struct ui_request ui;
 static struct ui_request queued_scan;
+static struct { bool pending; u8 bssid[ETH_ALEN]; u8 pmk[32]; } pmk_req;
+static bool active_join_external_eap;
 static struct { bool pending, enabled; unsigned revision; } radio;
 static u64 scan_deadline;
 static bool scan_waiting, active_scan_unscoped;
@@ -58,6 +61,7 @@ static bool join_waiting;
 struct tx_slot {
   unsigned length, epoch;
   u32 csum_flags;
+  bool is_eapol;
   void *context;
   nw_packet_reader reader;
   void (*release)(void *);
@@ -316,6 +320,30 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
   kfree_skb(packet); return 0;
 }
 static void input_flush(struct net_device *dev) { (void)dev; if (nw_events.rx_flush) nw_events.rx_flush(); }
+static int flat_packet_read(void *context, size_t offset, void *destination, size_t length) {
+  memcpy(destination, (const u8 *)context + offset, length);
+  return 0;
+}
+static void rx_control_bsd(const u8 *eth, size_t length) {
+  if (!eth || length < ETH_HLEN) return;
+  if (nw_events.rx_packet_ex) {
+    nw_wifi_stats.frames++;
+    nw_events.rx_packet_ex((void *)eth, length, flat_packet_read, 0u);
+    if (nw_events.rx_flush) nw_events.rx_flush();
+    return;
+  }
+  if (nw_events.rx_packet) {
+    nw_wifi_stats.frames++;
+    nw_events.rx_packet((void *)eth, length, flat_packet_read);
+    if (nw_events.rx_flush) nw_events.rx_flush();
+    return;
+  }
+  if (nw_events.rx) {
+    nw_wifi_stats.frames++;
+    nw_events.rx(eth, length);
+    if (nw_events.rx_flush) nw_events.rx_flush();
+  }
+}
 static void ready(struct net_device *dev) {
   dev->input = input; dev->input_flush = input_flush;
   lx_shared_spin_lock(&boundary_lock);
@@ -336,6 +364,8 @@ static void clear_connection(unsigned state) {
   status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN;
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+  active_join_external_eap = false;
+  memzero_explicit(&pmk_req, sizeof(pmk_req));
   sta_interactive_until_ms = 0;
   sta_high_throughput_until_ms = 0;
   sta_bulk_throughput_until_ms = 0;
@@ -390,6 +420,15 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     for (unsigned i = 0; i < bss_count; i++) if (ether_addr_equal(bsses[i].bssid, status.bssid)) { status.signal_dbm = bsses[i].signal_dbm; break; }
     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_SIGNAL, &value) && (s32)value >= -127 && (s32)value < 0)
       status.signal_dbm = (s32)value;
+    if (active_join_external_eap) {
+      u8 bssid_copy[ETH_ALEN];
+      memcpy(bssid_copy, status.bssid, ETH_ALEN);
+      join_deadline = lx_now_ms() + 180000;
+      sync_p2p_coex_locked();
+      lx_shared_spin_unlock(&boundary_lock);
+      if (nw_events.enterprise_associated) nw_events.enterprise_associated(bssid_copy);
+      return;
+    }
     break;
   }
   case NW_CONTROL_SET_PORT:
@@ -457,6 +496,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
 int nw_mainline_init(void) {
   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false; teardown_active = false;
   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
+  memzero_explicit(&pmk_req, sizeof(pmk_req)); active_join_external_eap = false;
   bss_count = rx_drops = 0; scan_ack_pending = false;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true;
   scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
@@ -492,6 +532,7 @@ int nw_mainline_init(void) {
     .before_radio_stop = before_radio_stop,
     .before_begin_attempt = before_begin_attempt,
     .before_sta_scan = before_sta_scan,
+    .rx_control_bsd = rx_control_bsd,
   };
   nw_cfg80211_observe(&callbacks);
   return 0;
@@ -548,9 +589,51 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   }
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
+  active_join_external_eap = false;
   join_waiting = true; join_deadline = lx_now_ms() + 30000;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
   lx_shared_spin_unlock(&boundary_lock); return 0;
+}
+int nw_wifi_connect_enterprise(const u8 *ssid, size_t length, const u8 *address,
+                               uint32_t akm_mask, const u8 *rsn_ie, size_t rsn_ie_len) {
+  if (!ssid || !length || length > 32 || !akm_mask || rsn_ie_len > sizeof(ui.rsn_ie) ||
+      (rsn_ie_len && !rsn_ie)) return -EINVAL;
+  lx_shared_spin_lock(&boundary_lock);
+  if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+  if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+  active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
+  memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
+  memcpy(ui.ssid, ssid, length); ui.ssid_length = (u8)length;
+  if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
+  ui.external_eap_akm = akm_mask;
+  if (rsn_ie_len) { memcpy(ui.rsn_ie, rsn_ie, rsn_ie_len); ui.rsn_ie_len = (u16)rsn_ie_len; }
+  int best_signal = -200;
+  for (unsigned i = 0; i < bss_count; i++) {
+    const struct nw_bss_info *bss = &bsses[i];
+    if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
+        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
+    best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
+  }
+  clear_connection(NW_STA_AUTH); status.ssid_len = (u8)length; memcpy(status.ssid, ssid, length); epoch++;
+  active_join_external_eap = true;
+  join_waiting = true; join_deadline = lx_now_ms() + 30000;
+  sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+  lx_shared_spin_unlock(&boundary_lock); return 0;
+}
+int nw_wifi_set_pmk(const u8 *bssid, const u8 *pmk, size_t pmk_len) {
+  if (!pmk || pmk_len != 32) return -EINVAL;
+  lx_shared_spin_lock(&boundary_lock);
+  if (stopping || !radio.enabled || !active_join_external_eap ||
+      (status.state != NW_STA_KEYS && status.state != NW_STA_UP)) {
+    lx_shared_spin_unlock(&boundary_lock);
+    return -ENOTCONN;
+  }
+  bool have_bssid = bssid && !is_zero_ether_addr(bssid);
+  memcpy(pmk_req.bssid, have_bssid ? bssid : status.bssid, ETH_ALEN);
+  memcpy(pmk_req.pmk, pmk, 32);
+  pmk_req.pending = true;
+  lx_shared_spin_unlock(&boundary_lock);
+  return 0;
 }
 void nw_wifi_disconnect(void) {
   lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
@@ -673,9 +756,14 @@ void nw_mainline_signal_update(const u8 *bssid, int signal) {
   lx_shared_spin_unlock(&boundary_lock);
   if (changed && nw_events.link_update) nw_events.link_update(&snapshot);
 }
+static bool is_eapol_ethertype(u16 eth_type) {
+  return eth_type == ETH_P_PAE || eth_type == ETH_P_PREAUTH;
+}
 static int queue_slot(const struct tx_slot *slot, int *wake_needed) {
   lx_shared_spin_lock(&boundary_lock);
-  if (stopping || status.state != NW_STA_UP || !tx_ring) {
+  bool allow_state = status.state == NW_STA_UP ||
+      (active_join_external_eap && status.state == NW_STA_KEYS && slot->is_eapol);
+  if (stopping || !allow_state || !tx_ring) {
     tx_refused_down++;
     lx_shared_spin_unlock(&boundary_lock);
     if (wake_needed) *wake_needed = 0;
@@ -706,7 +794,8 @@ int nw_wifi_tx(const u8 *bytes, size_t length) {
   u8 *copy = lx_alloc(length, 0);
   if (!copy) return -ENOMEM;
   memcpy(copy, bytes, length);
-  struct tx_slot slot = { .length = (unsigned)length, .copy = copy };
+  u16 eth_type = get_unaligned_be16(copy + 12);
+  struct tx_slot slot = { .length = (unsigned)length, .is_eapol = is_eapol_ethertype(eth_type), .copy = copy };
   int r = queue_slot(&slot, NULL);
   if (r) lx_free(copy);
   return r;
@@ -715,9 +804,12 @@ int nw_wifi_tx_packet_ex(void *context, size_t length, nw_packet_reader reader, 
                          uint32_t csum_flags, int *wake_needed) {
   if (wake_needed) *wake_needed = 0;
   if (!context || !reader || !release || length < ETH_HLEN || length > 2000) return -EINVAL;
+  u8 etype_bytes[2] = {0, 0};
+  bool is_eapol = (reader(context, 12, etype_bytes, 2) == 0) && is_eapol_ethertype(get_unaligned_be16(etype_bytes));
   struct tx_slot slot = {
     .length = (unsigned)length,
     .csum_flags = csum_flags,
+    .is_eapol = is_eapol,
     .context = context,
     .reader = reader,
     .release = release,
@@ -788,7 +880,8 @@ static void transmit(void) {
   unsigned sent_this_batch = 0;
   for (unsigned budget = 0; budget < 512; budget++) {
     struct tx_slot item = { 0 };
-    bool have = false, allowed = false;
+    bool have = false, allowed = false, ext_eap = false;
+    unsigned st_state = NW_STA_OFF;
     lx_shared_spin_lock(&boundary_lock);
     if (tx_count && tx_ring) {
       item = tx_ring[tx_head];
@@ -798,12 +891,33 @@ static void transmit(void) {
       tx_dequeued++;
       sent_this_batch++;
       have = true;
-      allowed = !stopping && status.state == NW_STA_UP && item.epoch == epoch;
+      st_state = status.state;
+      ext_eap = active_join_external_eap;
+      allowed = !stopping && item.epoch == epoch &&
+                (st_state == NW_STA_UP || (ext_eap && st_state == NW_STA_KEYS && item.is_eapol));
     }
     lx_shared_spin_unlock(&boundary_lock);
     if (!have) break;
     struct net_device *dev = nw_cfg80211_primary();
-    if (allowed && dev && netif_running(dev)) {
+    if (allowed && item.is_eapol && ext_eap) {
+      if (item.length >= ETH_HLEN + 4 && item.length <= 2000) {
+        u8 *buf = lx_alloc(item.length, 0);
+        if (buf) {
+          int error = item.reader ? item.reader(item.context, 0, buf, item.length) : 0;
+          if (!item.reader) memcpy(buf, item.copy, item.length);
+          if (!error) {
+            u16 eth_type = get_unaligned_be16(buf + 12);
+            /* Split-plane TX: route non-EAPOL-Key frames from eapolclient over control port. */
+            if (is_eapol_ethertype(eth_type) && buf[ETH_HLEN + 1] != 3) {
+              (void)nw_cfg80211_tx_eapol_bsd(buf, eth_type, buf + ETH_HLEN, item.length - ETH_HLEN,
+                                             st_state != NW_STA_UP);
+            }
+          }
+          memzero_explicit(buf, item.length);
+          lx_free(buf);
+        }
+      }
+    } else if (allowed && dev && netif_running(dev)) {
       unsigned reserve = dev->needed_headroom + 64;
       struct sk_buff *packet = alloc_skb(reserve + item.length + dev->needed_tailroom, GFP_KERNEL);
       if (packet) {
@@ -890,17 +1004,41 @@ void nw_mainline_run(void) {
   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
+  bool pmk_pending = false;
+  u8 pmk_bssid[ETH_ALEN], pmk_bytes[32];
+  lx_shared_spin_lock(&boundary_lock);
+  if (pmk_req.pending) {
+    pmk_pending = true;
+    memcpy(pmk_bssid, pmk_req.bssid, ETH_ALEN);
+    memcpy(pmk_bytes, pmk_req.pmk, sizeof(pmk_bytes));
+    memzero_explicit(&pmk_req, sizeof(pmk_req));
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  if (pmk_pending) {
+    u8 pbuf[128]; struct nw_control_builder pb;
+    if (!nw_cfg80211_event_begin(&pb, pbuf, sizeof(pbuf), NW_CONTROL_SET_PMK, 0) &&
+        !nw_control_put(&pb, NW_CONTROL_ATTR_BSSID, pmk_bssid, ETH_ALEN) &&
+        !nw_control_put(&pb, NW_CONTROL_ATTR_PMK, pmk_bytes, sizeof(pmk_bytes))) {
+      (void)nw_cfg80211_event_send(&pb);
+    }
+    memzero_explicit(pbuf, sizeof(pbuf));
+    memzero_explicit(pmk_bytes, sizeof(pmk_bytes));
+  }
   if (pending.operation) {
-    u8 bytes[512]; struct nw_control_builder b;
+    u8 bytes[1024]; struct nw_control_builder b;
     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
       result = nw_cfg80211_begin_attempt();
       if (!result) {
+        nw_cfg80211_set_external_eap(pending.external_eap_akm != 0);
         nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
         result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
           nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, pending.password, pending.password_length) ||
           (pending.frequency && nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, pending.frequency)) ||
-          (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN));
+          (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN)) ||
+          (pending.external_eap_akm && nw_control_put_u32(&b, NW_CONTROL_ATTR_EXTERNAL_EAP, pending.external_eap_akm)) ||
+          (pending.external_eap_akm && pending.rsn_ie_len &&
+           nw_control_put(&b, NW_CONTROL_ATTR_IE, pending.rsn_ie, pending.rsn_ie_len));
       }
     } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
       lx_shared_spin_lock(&boundary_lock); teardown_active = true; lx_shared_spin_unlock(&boundary_lock);
@@ -942,7 +1080,7 @@ void nw_mainline_run(void) {
 }
 static int nw_mainline_tx_pending(void) {
   lx_shared_spin_lock(&boundary_lock);
-  bool pending = tx_count != 0;
+  bool pending = tx_count != 0 || pmk_req.pending;
   lx_shared_spin_unlock(&boundary_lock);
   return pending ? 1 : 0;
 }

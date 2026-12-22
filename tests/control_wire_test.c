@@ -12,12 +12,17 @@ int main(void) {
   size_t unchanged = builder.length;
   assert(nw_control_put(&builder, NW_CONTROL_ATTR_KEY, key, sizeof(key)) == NW_CONTROL_CODEC_DUPLICATE && builder.length == unchanged);
   assert(!nw_control_put(&builder, NW_CONTROL_ATTR_EAPOL, eapol, sizeof(eapol)));
+  assert(!nw_control_put_u32(&builder, NW_CONTROL_ATTR_EXTERNAL_EAP, 0x06u));
+  assert(!nw_control_put(&builder, NW_CONTROL_ATTR_PMK, key, sizeof(key)));
   struct nw_control_view view;
   assert(!nw_control_decode(builder.bytes, builder.length, &view));
   assert(view.header.sequence == UINT32_MAX && view.header.generation == UINT64_MAX && view.header.session == 0x123456789abcdef0ULL);
   size_t length;
   assert(!memcmp(nw_control_get(&view, NW_CONTROL_ATTR_KEY, &length), key, sizeof(key)) && length == sizeof(key));
   assert(!memcmp(nw_control_get(&view, NW_CONTROL_ATTR_EAPOL, &length), eapol, sizeof(eapol)) && length == sizeof(eapol));
+  uint32_t ext_eap = 0;
+  assert(!nw_control_get_u32(&view, NW_CONTROL_ATTR_EXTERNAL_EAP, &ext_eap) && ext_eap == 0x06u);
+  assert(!memcmp(nw_control_get(&view, NW_CONTROL_ATTR_PMK, &length), key, sizeof(key)) && length == sizeof(key));
   assert(!nw_control_get(&view, NW_CONTROL_ATTR_REASON, &length) && !length);
   for (size_t size = 0; size < builder.length; size++) assert(nw_control_decode(builder.bytes, size, &view) < 0);
   memcpy(malformed, builder.bytes, builder.length); malformed[4]++;

@@ -221,6 +221,8 @@ static int join_result, last_link_loss_reason;
 static void joined(int result) { join_completions++; join_result = result; }
 static void lost_link(int reason) { link_losses++; last_link_loss_reason = reason; }
 static void signal_changed(const struct nw_wifi_status *copy) { assert(copy->state == NW_STA_UP && copy->signal_dbm < 0); signal_updates++; }
+static unsigned ent_assoc_calls;
+static void on_ent_assoc(const u8 b[6]) { (void)b; ent_assoc_calls++; }
 static void join_completion_and_signal(void) {
   const struct nw_wifi_events callbacks = {.connect_done = joined, .link_lost = lost_link, .link_update = signal_changed}; nw_wifi_set_events(&callbacks);
   const u8 name[] = "timeout", address[] = {2,3,4,5,6,7}, other[] = {2,3,4,5,6,8};
@@ -2224,6 +2226,39 @@ int main(void) {
   wifi_perf_cd88aw_regression(dev);
   awdl_hwdp_ba_session_regression();
   awdl_mac_rotation_regression();
+  {
+    /* Enterprise 802.1X split-plane TX gate, 180s deadline, and SET_PMK queueing. */
+    ent_assoc_calls = 0;
+    struct nw_wifi_events evs = { .enterprise_associated = on_ent_assoc };
+    nw_wifi_set_events(&evs);
+    const u8 ent_ssid[] = "XMU-DORM", ent_bssid[6] = {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+    const u8 rsn[22] = {0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 1, 0, 0};
+    assert(!nw_wifi_connect_enterprise(ent_ssid, sizeof(ent_ssid) - 1, ent_bssid, NW_EAP_AKM_RSN_8021X, rsn, sizeof(rsn)));
+    assert(active_join_external_eap && ui.external_eap_akm == NW_EAP_AKM_RSN_8021X && ui.rsn_ie_len == sizeof(rsn));
+    memzero_explicit(&ui, sizeof(ui));
+    u8 ebuf[256]; struct nw_control_builder eb; struct nw_control_view eview;
+    assert(!nw_control_begin(&eb, ebuf, sizeof(ebuf), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, 1, 1, 0));
+    assert(!nw_control_put_u32(&eb, NW_CONTROL_ATTR_STATUS_CODE, 0));
+    assert(!nw_control_put(&eb, NW_CONTROL_ATTR_BSSID, ent_bssid, 6));
+    assert(!nw_control_put_u32(&eb, NW_CONTROL_ATTR_FREQUENCY, 5180));
+    assert(!nw_control_decode(ebuf, eb.length, &eview));
+    event(NW_CONTROL_ASSOC_RESULT, 0, &eview);
+    assert(status.state == NW_STA_KEYS && ent_assoc_calls == 1);
+    /* Non-EAPOL IPv4 frame MUST remain blocked in NW_STA_KEYS. */
+    u8 ipv4[60] = {0}; ipv4[12] = 0x08; ipv4[13] = 0x00;
+    assert(nw_wifi_tx(ipv4, sizeof(ipv4)) == -ENOBUFS);
+    /* EAP-Packet (0x888e, type=0) MUST be accepted into TX ring in NW_STA_KEYS. */
+    u8 eap[24] = {0}; memcpy(eap, ent_bssid, 6); eap[12] = 0x88; eap[13] = 0x8e; eap[14] = 1; eap[15] = 0;
+    assert(!nw_wifi_tx(eap, sizeof(eap)));
+    /* SET_PMK queues PMK safely during NW_STA_KEYS. */
+    u8 pmk[32]; memset(pmk, 0x5a, sizeof(pmk));
+    assert(nw_wifi_set_pmk(ent_bssid, pmk, 31) == -EINVAL);
+    assert(!nw_wifi_set_pmk(ent_bssid, pmk, 32) && pmk_req.pending);
+    nw_wifi_disconnect();
+    assert(!active_join_external_eap && !pmk_req.pending);
+    nw_mainline_poll(); for (unsigned i = 0; i < 8; i++) lx_pump();
+    nw_wifi_set_events(NULL);
+  }
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

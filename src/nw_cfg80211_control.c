@@ -15,8 +15,28 @@ static uint64_t owner, generation = 1;
 static struct work_struct ready_work;
 static bool sa_query_registered;
 static bool radio_enabled = true;
+static bool external_eap_active;
 struct bss_snapshot { struct bss_snapshot *next; size_t length; u8 bytes[]; };
 static struct bss_snapshot *snapshot;
+
+void nw_cfg80211_set_external_eap(bool active) { external_eap_active = active; }
+int nw_cfg80211_tx_eapol_bsd(const u8 *dst, u16 proto_host, const u8 *payload, size_t len, bool no_encrypt) {
+  if (!primary || !primary->registered || !radio_enabled || !dst || !payload || len < 4 || len > 4096 ||
+      (proto_host != ETH_P_PAE && proto_host != ETH_P_PREAUTH)) return -EINVAL;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
+  int result = -ENOTCONN;
+  rtnl_lock();
+  wiphy_lock(&rdev->wiphy);
+  if (primary->ieee80211_ptr->connected && rdev->ops->tx_control_port) {
+    u64 cookie = 0;
+    result = rdev_tx_control_port(rdev, primary, payload, len, dst, cpu_to_be16(proto_host), no_encrypt, -1, &cookie);
+  } else if (primary->ieee80211_ptr->connected) {
+    result = -EOPNOTSUPP;
+  }
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  return result;
+}
 
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *value) {
   if (value) observer = *value; else memset(&observer, 0, sizeof(observer));
@@ -198,7 +218,12 @@ static int associate(struct cfg80211_registered_device *rdev, const struct nw_co
   }
   if ((pairwise && !cipher_supported(&rdev->wiphy, pairwise)) ||
       (group && !cipher_supported(&rdev->wiphy, group)) ||
-      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE && akm != WLAN_AKM_SUITE_8021X && akm != WLAN_AKM_SUITE_8021X_SHA256))
+      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE &&
+       akm != WLAN_AKM_SUITE_8021X && akm != WLAN_AKM_SUITE_8021X_SHA256
+#ifdef WLAN_AKM_SUITE_8021X_SUITE_B_192
+       && akm != WLAN_AKM_SUITE_8021X_SUITE_B_192
+#endif
+      ))
     return -EOPNOTSUPP;
   struct cfg80211_assoc_request assoc_request = { .link_id = -1, .use_mfp = mfp };
   assoc_request.bss = find_bss(rdev, request);
@@ -396,7 +421,7 @@ static void opened(void *unused, uint64_t session) { (void)unused; owner = sessi
 static void closed(void *unused, uint64_t session) {
   (void)unused;
   if (owner != session) return;
-  owner = 0; generation++; snapshot_free();
+  owner = 0; generation++; snapshot_free(); external_eap_active = false;
   if (primary) {
     if (observer.before_radio_stop) observer.before_radio_stop();
     rtnl_lock();
@@ -409,6 +434,7 @@ static void closed(void *unused, uint64_t session) {
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
+  external_eap_active = false;
   if (observer.before_begin_attempt) observer.before_begin_attempt();
   rtnl_lock(); dev_close(primary); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
   /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before
@@ -426,7 +452,7 @@ int nw_cfg80211_set_power(int enabled) {
   if (!enabled && observer.before_radio_stop) observer.before_radio_stop();
   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
   rtnl_lock();
-  if (!enabled) { radio_enabled = false; dev_close(primary); }
+  if (!enabled) { radio_enabled = false; external_eap_active = false; dev_close(primary); }
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;
   if (enabled) radio_enabled = result == 0;
@@ -437,13 +463,14 @@ static void ready(struct work_struct *work) {
   if (primary && observer.ready) observer.ready(primary);
 }
 int nl80211_init(void) {
-  radio_enabled = true; sa_query_registered = false;
+  radio_enabled = true; sa_query_registered = false; external_eap_active = false;
   INIT_WORK(&ready_work, ready);
   const struct nw_control_dispatch dispatch = { .opened = opened, .closed = closed, .request = native_request };
   int result = nw_wifi_control_bind(&dispatch);
   return result == NW_CONTROL_OK ? 0 : -EBUSY;
 }
 void nl80211_exit(void) {
+  external_eap_active = false;
   nw_wifi_control_shutdown(); cancel_work_sync(&ready_work); snapshot_free();
   if (primary) { dev_put(primary); primary = NULL; }
   owner = 0;
@@ -524,6 +551,7 @@ void nl80211_send_assoc_timeout(struct cfg80211_registered_device *rdev, struct 
 }
 static void disconnected(struct net_device *dev, const u8 *address, u16 reason, bool local) {
   if (dev != primary) return;
+  external_eap_active = false;
   u8 bytes[128]; struct nw_control_builder b;
   if (!nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_DISCONNECTED, 0) &&
       !nw_control_put(&b, NW_CONTROL_ATTR_BSSID, address, ETH_ALEN) &&
@@ -550,6 +578,19 @@ bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool 
   if (!bytes) return false;
   u8 *payload = bytes + capacity;
   if (skb_copy_bits(skb, 0, payload, skb->len)) { kfree(bytes); return false; }
+  /* Split-plane 802.1X: EAPOL types != 3 (EAP-Packet/Start/Logoff/ASF) go to BSD en0 PF_NDRV (eapolclient);
+   * type 3 (EAPOL-Key M1/M3/G1) stays routed to unixnu-wpa_supplicant. */
+  if (external_eap_active && payload[1] != 3 && observer.rx_control_bsd) {
+    size_t frame_len = ETH_HLEN + skb->len;
+    u8 *frame = kmalloc(frame_len, GFP_ATOMIC);
+    if (!frame) { memzero_explicit(bytes, allocation); kfree(bytes); return false; }
+    memcpy(frame, ethernet, ETH_HLEN);
+    memcpy(frame + ETH_HLEN, payload, skb->len);
+    observer.rx_control_bsd(frame, frame_len);
+    memzero_explicit(frame, frame_len); kfree(frame);
+    memzero_explicit(bytes, allocation); kfree(bytes);
+    return true;
+  }
   int result = nw_cfg80211_event_begin(&b, bytes, capacity, NW_CONTROL_RX_EAPOL, 0) ||
     nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ethernet->h_source, ETH_ALEN) ||
     nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, unencrypted) ||

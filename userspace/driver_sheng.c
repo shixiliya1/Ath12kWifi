@@ -18,7 +18,23 @@ struct sheng_driver {
   unsigned references;
   unsigned join_frequency;
   int closing, failed, drain_scheduled, scan_active, scan_aborting;
+  int external_eap, external_pmk_set;
+  u8 pending_eapol_bssid[ETH_ALEN];
+  u8 pending_eapol_key[512];
+  size_t pending_eapol_len;
+  int pending_eapol_encrypted;
 };
+void nw_sheng_set_external_eap(void *priv, int enabled)
+{
+  struct sheng_driver *driver = priv;
+  if (!driver) return;
+  driver->external_eap = !!enabled;
+  driver->external_pmk_set = 0;
+  driver->pending_eapol_len = 0;
+  driver->pending_eapol_encrypted = 0;
+  os_memset(driver->pending_eapol_bssid, 0, sizeof(driver->pending_eapol_bssid));
+  forced_memzero(driver->pending_eapol_key, sizeof(driver->pending_eapol_key));
+}
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
 static void sheng_scan_timeout(void *eloop_ctx, void *timeout_ctx);
@@ -324,6 +340,8 @@ static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
 {
   struct sheng_driver *driver = priv;
   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
+  if (driver->external_eap && payload && length >= 2 && payload[1] != 3)
+    return 0; /* External eapolclient owns EAP frames; suppress autonomous EAPOL-Start/Response. */
   if (!destination || protocol != ETH_P_EAPOL || link_id >= 0 ||
       sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_TX_EAPOL)) return -1;
   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, destination, ETH_ALEN) ||
@@ -456,11 +474,15 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
       event.assoc_info.req_ies = nw_control_get(view, NW_CONTROL_ATTR_REQUEST_IE, &event.assoc_info.req_ies_len);
       event.assoc_info.freq = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
       wpa_supplicant_event(driver->context, EVENT_ASSOC, &event);
+      if (driver->external_eap) nw_supplicant_external_eap_assoc(driver->context);
     }
     break;
   }
   case NW_CONTROL_DISCONNECTED:
     os_memset(driver->bssid, 0, ETH_ALEN);
+    driver->external_pmk_set = 0;
+    driver->pending_eapol_len = 0;
+    forced_memzero(driver->pending_eapol_key, sizeof(driver->pending_eapol_key));
     event.deauth_info.addr = bssid;
     event.deauth_info.reason_code = sheng_value(view, NW_CONTROL_ATTR_REASON, WLAN_REASON_UNSPECIFIED);
     event.deauth_info.locally_generated = sheng_value(view, NW_CONTROL_ATTR_LOCAL_ONLY, 0);
@@ -472,7 +494,39 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     if (!event.eapol_rx.data || event.eapol_rx.data_len < 4) break;
     event.eapol_rx.encrypted = sheng_value(view, NW_CONTROL_ATTR_NO_ENCRYPT, 1) ? FRAME_NOT_ENCRYPTED : FRAME_ENCRYPTED;
     event.eapol_rx.link_id = -1;
+    if (driver->external_eap && !driver->external_pmk_set && event.eapol_rx.data[1] == 3) {
+      if (event.eapol_rx.data_len <= sizeof(driver->pending_eapol_key)) {
+        os_memcpy(driver->pending_eapol_bssid, bssid, ETH_ALEN);
+        os_memcpy(driver->pending_eapol_key, event.eapol_rx.data, event.eapol_rx.data_len);
+        driver->pending_eapol_len = event.eapol_rx.data_len;
+        driver->pending_eapol_encrypted = event.eapol_rx.encrypted;
+      }
+      break;
+    }
     wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &event); break;
+  case NW_CONTROL_SET_PMK: {
+    size_t pmk_len = 0;
+    const u8 *pmk = nw_control_get(view, NW_CONTROL_ATTR_PMK, &pmk_len);
+    if (!driver->external_eap || !bssid || !pmk || pmk_len != 32) break;
+    u8 pmk_copy[32];
+    os_memcpy(pmk_copy, pmk, 32);
+    int rc = nw_supplicant_set_external_pmk(driver->context, bssid, pmk_copy, 32);
+    forced_memzero(pmk_copy, sizeof(pmk_copy));
+    if (rc) break;
+    driver->external_pmk_set = 1;
+    if (driver->pending_eapol_len >= 4) {
+      os_memset(&event, 0, sizeof(event));
+      event.eapol_rx.src = driver->pending_eapol_bssid;
+      event.eapol_rx.data = driver->pending_eapol_key;
+      event.eapol_rx.data_len = driver->pending_eapol_len;
+      event.eapol_rx.encrypted = driver->pending_eapol_encrypted;
+      event.eapol_rx.link_id = -1;
+      wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &event);
+      driver->pending_eapol_len = 0;
+      forced_memzero(driver->pending_eapol_key, sizeof(driver->pending_eapol_key));
+    }
+    break;
+  }
   case NW_CONTROL_EAPOL_STATUS:
     if (!frame || length < ETH_HLEN) break;
     event.eapol_tx_status.dst = frame;

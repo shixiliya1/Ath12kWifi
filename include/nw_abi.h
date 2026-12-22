@@ -48,10 +48,11 @@ void nw_wifi_buffer_pool_trim(void);
 /* ---- station interface, as the board's network code uses it ----
  * Calls may come from any board thread; each only queues a request (or copies a snapshot) and returns. The work runs, and the events below
  * are called, from whichever thread calls nw_wifi_step, so event handlers must not block. */
+#define NW_BSS_IE_MAX 1024u
 struct nw_bss_info {
   uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
   uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
-  uint16_t ie_len; uint8_t ie[384];                  /* the information elements as the access point sent them */
+  uint16_t ie_len; uint8_t ie[NW_BSS_IE_MAX];        /* the information elements as the access point sent them */
 };
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
@@ -69,6 +70,12 @@ enum {
   NW_CSUM_TX_TCP6  = 1u << 3,
   NW_CSUM_TX_UDP6  = 1u << 4,
 };
+enum {
+  NW_EAP_AKM_WPA_8021X        = 1u << 0,
+  NW_EAP_AKM_RSN_8021X        = 1u << 1,
+  NW_EAP_AKM_RSN_8021X_SHA256 = 1u << 2,
+  NW_EAP_AKM_SUITE_B_192      = 1u << 3,
+};
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
   void (*scan_done)(void);
@@ -79,6 +86,7 @@ struct nw_wifi_events {
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
   void (*rx_packet_ex)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags); /* optional: with HW RX checksum status */
+  void (*enterprise_associated)(const uint8_t bssid[6]); /* Stage 1 L2 assoc complete in NW_STA_KEYS */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
@@ -90,6 +98,9 @@ int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success; age_ms is taken at this call: the time since the
                                                                           * network was last heard, sleep included; 0 for the joined one */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
+int nw_wifi_connect_enterprise(const uint8_t *ssid, size_t len, const uint8_t *bssid,
+                               uint32_t akm_mask, const uint8_t *rsn_ie, size_t rsn_ie_len);
+int nw_wifi_set_pmk(const uint8_t *bssid, const uint8_t *pmk, size_t pmk_len);
 void nw_wifi_disconnect(void);
 int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */

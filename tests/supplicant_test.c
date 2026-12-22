@@ -63,6 +63,22 @@ static const u8 rsn_transition[] = {
   2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8,
   0x80, 0x00
 };
+/* Pure WPA2-802.1X RSN IE: akm=802.1X (1) */
+static const u8 rsn_eap[] = {
+  0x30, 0x14, 1, 0,
+  0, 0x0f, 0xac, 4,
+  1, 0, 0, 0x0f, 0xac, 4,
+  1, 0, 0, 0x0f, 0xac, 1,
+  0, 0
+};
+/* WPA2-802.1X-SHA256 RSN IE: akm=802.1X-SHA256 (5), capab=MFPC|MFPR (0x00c0) */
+static const u8 rsn_eap_sha256[] = {
+  0x30, 0x14, 1, 0,
+  0, 0x0f, 0xac, 4,
+  1, 0, 0, 0x0f, 0xac, 4,
+  1, 0, 0, 0x0f, 0xac, 5,
+  0xc0, 0x00
+};
 /* RSNXE IE advertising SAE Hash-to-Element (BIT(5) == 0x20) */
 static const u8 rsnxe_h2e[] = {WLAN_EID_RSNX, 1, 0x20};
 
@@ -82,6 +98,9 @@ static int open_network, wrong_password, scan_mode, scan_abort_join_mode;
 static int mixed_mode, wpa1_mode, sae_mode, transition_mode, wrong_sae, wrong_sae_local;
 /* WPA2/WPA3 transition AP, station given the daemon's pre-derived PMK (IO80211 cipher 6): PSK, never SAE. */
 static int transition_pmk;
+static int eap_external_mode, eap_early_m1_mode, eap_sha256_mfp_mode;
+static u8 external_eap_pmk[32];
+static _Atomic unsigned autonomous_eap_tx;
 static int marks_mode;
 static unsigned scan_frequencies_seen, scans_requested;
 #ifdef CONFIG_SAE
@@ -117,12 +136,14 @@ static int active_akmp(void)
 #ifdef CONFIG_SAE
   if (sae_mode || transition_mode) return WPA_KEY_MGMT_SAE;
 #endif
+  if (eap_sha256_mfp_mode) return WPA_KEY_MGMT_IEEE8021X_SHA256;
+  if (eap_external_mode) return WPA_KEY_MGMT_IEEE8021X;
   return WPA_KEY_MGMT_PSK;
 }
 static unsigned active_key_ver(void)
 {
   if (wpa1_mode) return WPA_KEY_INFO_TYPE_HMAC_MD5_RC4;
-  if (sae_mode || transition_mode) return WPA_KEY_INFO_TYPE_AKM_DEFINED;
+  if (sae_mode || transition_mode || eap_sha256_mfp_mode) return WPA_KEY_INFO_TYPE_AKM_DEFINED;
   return WPA_KEY_INFO_TYPE_HMAC_SHA1_AES;
 }
 static size_t beacon_security_ies(u8 *dst)
@@ -146,6 +167,14 @@ static size_t beacon_security_ies(u8 *dst)
     os_memcpy(dst, rsn_transition, sizeof(rsn_transition));
     os_memcpy(dst + sizeof(rsn_transition), rsnxe_h2e, sizeof(rsnxe_h2e));
     return sizeof(rsn_transition) + sizeof(rsnxe_h2e);
+  }
+  if (eap_sha256_mfp_mode) {
+    os_memcpy(dst, rsn_eap_sha256, sizeof(rsn_eap_sha256));
+    return sizeof(rsn_eap_sha256);
+  }
+  if (eap_external_mode) {
+    os_memcpy(dst, rsn_eap, sizeof(rsn_eap));
+    return sizeof(rsn_eap);
   }
   os_memcpy(dst, rsn_wpa2, sizeof(rsn_wpa2));
   return sizeof(rsn_wpa2);
@@ -237,6 +266,12 @@ static void message3_send(void)
     offset += sizeof(rsn_transition);
     os_memcpy(plain + offset, rsnxe_h2e, sizeof(rsnxe_h2e));
     offset += sizeof(rsnxe_h2e);
+  } else if (eap_sha256_mfp_mode) {
+    os_memcpy(plain + offset, rsn_eap_sha256, sizeof(rsn_eap_sha256));
+    offset += sizeof(rsn_eap_sha256);
+  } else if (eap_external_mode) {
+    os_memcpy(plain + offset, rsn_eap, sizeof(rsn_eap));
+    offset += sizeof(rsn_eap);
   } else {
     os_memcpy(plain + offset, rsn_wpa2, sizeof(rsn_wpa2));
     offset += sizeof(rsn_wpa2);
@@ -250,7 +285,7 @@ static void message3_send(void)
   os_memcpy(kde + 8, gtk, gtk_len);
   offset += 8 + gtk_len;
 
-  if (sae_mode || transition_mode || transition_pmk) {
+  if (sae_mode || transition_mode || transition_pmk || eap_sha256_mfp_mode) {
     /* IEEE 802.11w IGTK KDE (OUI 00-0F-AC:9, 4B OUI+type + 2B keyid + 6B IPN + 16B key = 28B body, 30B total). */
     u8 *ikde = plain + offset;
     ikde[0] = 0xdd; ikde[1] = 28;
@@ -300,7 +335,12 @@ static void group_rekey(void)
 static void transmitted(const struct nw_control_view *request)
 {
   size_t length; const u8 *data = nw_control_get(request, NW_CONTROL_ATTR_EAPOL, &length);
-  assert(data && length >= 99 && length <= 512);
+  assert(data && length >= 4 && length <= 512);
+  if (eap_external_mode && data[1] != IEEE802_1X_TYPE_EAPOL_KEY) {
+    autonomous_eap_tx++;
+    assert(!"wpa_supplicant emitted autonomous non-Key EAPOL in external EAP mode");
+  }
+  assert(length >= 99);
   const struct wpa_eapol_key *key = (const void *)(data + 4);
   unsigned info = WPA_GET_BE16(key->key_info);
   assert(!(info & WPA_KEY_INFO_ACK));
@@ -314,7 +354,9 @@ static void transmitted(const struct nw_control_view *request)
       os_memcpy(pmk, ap_sae.pmk, 32);
     } else
 #endif
-    {
+    if (eap_external_mode) {
+      os_memcpy(pmk, external_eap_pmk, 32);
+    } else {
       assert(!pbkdf2_sha1((const char *)password, ssid, sizeof(ssid) - 1, 4096, pmk, sizeof(pmk)));
     }
     int pairwise_cipher = WPA_CIPHER_CCMP;
@@ -571,6 +613,12 @@ static void *kernel(void *unused)
       } else if (sae_mode || transition_mode) {
         assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_CCMP);
         assert(akm == RSN_AUTH_KEY_MGMT_SAE && mfp == 1 && wpa_versions == 4);
+      } else if (eap_sha256_mfp_mode) {
+        assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_CCMP);
+        assert(akm == RSN_AUTH_KEY_MGMT_802_1X_SHA256 && mfp == 1 && wpa_versions == 2);
+      } else if (eap_external_mode) {
+        assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_CCMP);
+        assert(akm == RSN_AUTH_KEY_MGMT_UNSPEC_802_1X && wpa_versions == 2);
       } else {
         assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_CCMP);
         assert(akm == RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X && wpa_versions == 2);
@@ -617,7 +665,10 @@ static void *kernel(void *unused)
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
       if (!open_network) assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
-      if (!open_network) {
+      if (eap_external_mode) {
+        assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_EXTERNAL_EAP,
+          eap_sha256_mfp_mode ? NW_EAP_AKM_RSN_8021X_SHA256 : NW_EAP_AKM_RSN_8021X));
+      } else if (!open_network) {
         if (wpa1_mode || transition_pmk) {
           /* Exercise 64-hex pre-derived PMK (IO80211 cipher=6 path). */
           u8 pmk[32];
@@ -667,7 +718,19 @@ static void *kernel(void *unused)
       size_t resp_len = beacon_security_ies(resp_ies);
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_IE, resp_ies, resp_len));
       send_packet(&b);
-      if (!open_network) message1();
+      if (eap_external_mode) {
+        if (eap_early_m1_mode) {
+          message1();
+          usleep(20000);
+        }
+        event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SET_PMK);
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_PMK, external_eap_pmk, sizeof(external_eap_pmk)));
+        send_packet(&b);
+        if (!eap_early_m1_mode) message1();
+      } else if (!open_network) {
+        message1();
+      }
       break;
     }
     case NW_CONTROL_SET_OPERSTATE: {
@@ -740,6 +803,12 @@ static void check(void *unused, void *unused2)
     if (transition_pmk) {
       assert(sae_commits_seen == 0 && sae_confirms_seen == 0 && igtk_installs == 1);
     }
+    if (eap_external_mode) {
+      assert(!autonomous_eap_tx);
+    }
+    if (eap_sha256_mfp_mode) {
+      assert(igtk_installs == 1);
+    }
     assert(!wrong_key_reports);
     power_waits_for_selection();
     passed = 1; eloop_terminate(); return;
@@ -767,6 +836,10 @@ int main(int argc, char **argv)
   sae_mode = !strcmp(mode, "wpa3-sae");
   transition_mode = !strcmp(mode, "wpa3-transition");
   transition_pmk = !strcmp(mode, "wpa3-transition-pmk");
+  eap_sha256_mfp_mode = !strcmp(mode, "wpa2-eap-sha256-mfp");
+  eap_early_m1_mode = !strcmp(mode, "wpa2-eap-early-m1");
+  eap_external_mode = eap_sha256_mfp_mode || eap_early_m1_mode || !strcmp(mode, "wpa2-eap-external");
+  for (unsigned i = 0; i < 32; i++) external_eap_pmk[i] = (u8)(0x33u + i * 3u);
   marks_mode = !strcmp(mode, "wpa2-marks") || !strcmp(mode, "wpa3-sae-marks");
   if (!strcmp(mode, "wpa3-sae-marks")) sae_mode = 1;
   if (marks_mode) password = (const u8 *)passphrase_marks;

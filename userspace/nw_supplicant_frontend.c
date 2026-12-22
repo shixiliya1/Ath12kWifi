@@ -8,11 +8,14 @@
 #include "common/sae.h"
 #endif
 #include "ctrl_iface.h"
+#include "rsn_supp/wpa.h"
+#include "eapol_supp/eapol_supp_sm.h"
 #include "nw_abi.h"
 #include "nw_supplicant_frontend.h"
 
 extern void nw_sheng_report_auth_failure(void *priv);
 extern void nw_sheng_report_request_failure(void *priv, unsigned operation, int status);
+extern void nw_sheng_set_external_eap(void *priv, int enabled);
 
 static int command(struct wpa_supplicant *supplicant, char *text, int network_id)
 {
@@ -46,9 +49,12 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
   const u8 *password = nw_control_get(event, NW_CONTROL_ATTR_PASSWORD, &password_length);
   size_t bssid_length;
   const u8 *bssid = nw_control_get(event, NW_CONTROL_ATTR_BSSID, &bssid_length);
+  uint32_t ext_eap = 0;
+  (void)nw_control_get_u32(event, NW_CONTROL_ATTR_EXTERNAL_EAP, &ext_eap);
   if (!ssid || !ssid_length || ssid_length > 32 || password_length > 64 ||
-      (password_length && password_length < 8) ||
+      (password_length && password_length < 8) || (ext_eap && password_length) ||
       (bssid && (bssid_length != ETH_ALEN || is_zero_ether_addr(bssid) || is_multicast_ether_addr(bssid)))) return -1;
+  nw_sheng_set_external_eap(supplicant->drv_priv, ext_eap != 0);
   int hex_pmk = 0;
   if (password_length == 64) {
     u8 psk[32];
@@ -72,7 +78,15 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
     if (command(supplicant, text, 0)) goto fail;
   }
   const char *key_mgmt = "NONE";
-  if (password_length == 64 && !hex_pmk) {
+  if (ext_eap) {
+#ifdef CONFIG_SUITEB192
+    key_mgmt = (ext_eap & NW_EAP_AKM_SUITE_B_192)
+      ? "WPA-EAP WPA-EAP-SHA256 WPA-EAP-SUITE-B-192"
+      : "WPA-EAP WPA-EAP-SHA256";
+#else
+    key_mgmt = "WPA-EAP WPA-EAP-SHA256";
+#endif
+  } else if (password_length == 64 && !hex_pmk) {
 #ifdef CONFIG_SAE
     key_mgmt = "SAE";
 #else
@@ -121,6 +135,18 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
     if (command(supplicant, text, 0)) goto fail;
     os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
     if (command(supplicant, text, 0)) goto fail;
+  } else if (ext_eap) {
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto %s", id,
+                (ext_eap & NW_EAP_AKM_WPA_8021X) ? "WPA RSN" : "RSN");
+    if (command(supplicant, text, 0)) goto fail;
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP TKIP", id);
+    if (command(supplicant, text, 0)) goto fail;
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d group CCMP TKIP", id);
+    if (command(supplicant, text, 0)) goto fail;
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
+    if (command(supplicant, text, 0)) goto fail;
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d proactive_key_caching 0", id);
+    if (command(supplicant, text, 0)) goto fail;
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
   if (command(supplicant, text, 0)) goto fail;
@@ -141,6 +167,7 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   case NW_CONTROL_DISCONNECT_REQUEST:
     /* CoreWiFi/airportd owns network selection; clear the active profile too so
      * wpa_supplicant never runs autonomous full-band scan retries in standby. */
+    nw_sheng_set_external_eap(supplicant->drv_priv, 0);
     result = (fixed_command(supplicant, "DISCONNECT") ||
               fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
     break;
@@ -167,10 +194,12 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   }
   case NW_CONTROL_POWER_REQUEST: {
     uint32_t state;
-    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state))
+    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) {
+      nw_sheng_set_external_eap(supplicant->drv_priv, 0);
       // Radio power does not select a network. Settings/wifid owns selection.
       result = (fixed_command(supplicant, "DISCONNECT") ||
                 fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+    }
     break;
   }
   }
@@ -214,4 +243,22 @@ void nw_supplicant_sae_confirm_check(void *context, int was_pending)
 #else
   (void)context; (void)was_pending;
 #endif
+}
+void nw_supplicant_external_eap_assoc(void *context)
+{
+  struct wpa_supplicant *supplicant = context;
+  if (!supplicant) return;
+  if (supplicant->wpa) wpa_sm_set_eapol(supplicant->wpa, NULL);
+  if (supplicant->eapol) eapol_sm_notify_portControl(supplicant->eapol, ForceAuthorized);
+  wpa_supplicant_req_auth_timeout(supplicant, 180, 0);
+}
+int nw_supplicant_set_external_pmk(void *context, const uint8_t *bssid, const uint8_t *pmk, size_t pmk_len)
+{
+  struct wpa_supplicant *supplicant = context;
+  if (!supplicant || !supplicant->wpa || !bssid || !pmk || pmk_len != 32) return -1;
+  wpa_sm_set_eapol(supplicant->wpa, NULL);
+  wpa_sm_set_pmk(supplicant->wpa, pmk, pmk_len, NULL, bssid);
+  if (supplicant->eapol) eapol_sm_notify_eap_success(supplicant->eapol, TRUE);
+  wpa_supplicant_req_auth_timeout(supplicant, 15, 0);
+  return 0;
 }

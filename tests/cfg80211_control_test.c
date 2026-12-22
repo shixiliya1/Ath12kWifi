@@ -7,7 +7,13 @@
 #include "../src/nw_cfg80211_control.c"
 
 static u64 ticks;
-static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, eapols, observed;
+static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, eapols, observed, bsd_eapol_rx;
+static u8 last_bsd_eapol[128]; static size_t last_bsd_eapol_len;
+static bool last_tx_no_encrypt;
+static void rx_bsd_cb(const u8 *eth, size_t length) {
+  assert(length <= sizeof(last_bsd_eapol));
+  memcpy(last_bsd_eapol, eth, length); last_bsd_eapol_len = length; bsd_eapol_rx++;
+}
 static unsigned reply_sequence;
 static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_length;
 static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
@@ -279,6 +285,27 @@ int main(void) {
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);
   nw_control_put(&request, NW_CONTROL_ATTR_EAPOL, "\2\3\0\0", 4); nw_control_put_u32(&request, NW_CONTROL_ATTR_ETHERTYPE, ETH_P_PAE);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_NO_ENCRYPT, 1); assert(exchange() == NW_CONTROL_OK && eapols == 1);
+  /* Split-plane 802.1X RX demux: type != 3 goes to BSD observer; type == 3 goes to NW_CONTROL_RX_EAPOL. */
+  {
+    struct nw_cfg80211_observer obs = { .rx_control_bsd = rx_bsd_cb };
+    nw_cfg80211_observe(&obs);
+    nw_cfg80211_set_external_eap(true);
+    struct sk_buff *eap_skb = alloc_skb(64, GFP_KERNEL); assert(eap_skb);
+    skb_reserve(eap_skb, ETH_HLEN);
+    u8 *mac_hdr = skb_push(eap_skb, ETH_HLEN);
+    memcpy(mac_hdr, mac, ETH_ALEN); memcpy(mac_hdr + ETH_ALEN, ap, ETH_ALEN);
+    put_unaligned_be16(ETH_P_PAE, mac_hdr + 12);
+    skb_reset_mac_header(eap_skb); skb_pull(eap_skb, ETH_HLEN);
+    eap_skb->protocol = cpu_to_be16(ETH_P_PAE);
+    u8 *p = skb_put(eap_skb, 4); p[0] = 1; p[1] = 0; p[2] = 0; p[3] = 0; /* EAP-Packet */
+    assert(cfg80211_rx_control_port(dev, eap_skb, true, -1) && bsd_eapol_rx == 1 && last_bsd_eapol_len == ETH_HLEN + 4 && last_bsd_eapol[ETH_HLEN + 1] == 0);
+    p[1] = 3; /* EAPOL-Key -> stays routed to wpa_supplicant */
+    assert(cfg80211_rx_control_port(dev, eap_skb, true, -1) && bsd_eapol_rx == 1);
+    kfree_skb(eap_skb);
+    nw_cfg80211_set_external_eap(false);
+    obs.rx_control_bsd = NULL; nw_cfg80211_observe(&obs);
+    (void)last_tx_no_encrypt;
+  }
   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 0); assert(exchange() == NW_CONTROL_OK && bss_expirations == 1);
   ((struct cfg80211_bss_ies *)bss[1].pub.ies)->data[2] = 'z';
   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK && bss_expirations == 1);
