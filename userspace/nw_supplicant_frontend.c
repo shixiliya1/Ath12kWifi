@@ -248,17 +248,24 @@ void nw_supplicant_external_eap_assoc(void *context)
 {
   struct wpa_supplicant *supplicant = context;
   if (!supplicant) return;
-  if (supplicant->wpa) wpa_sm_set_eapol(supplicant->wpa, NULL);
-  if (supplicant->eapol) eapol_sm_notify_portControl(supplicant->eapol, ForceAuthorized);
+  if (supplicant->eapol) {
+    eapol_sm_notify_portValid(supplicant->eapol, false);
+    eapol_sm_notify_portEnabled(supplicant->eapol, false);
+  }
   wpa_supplicant_req_auth_timeout(supplicant, 180, 0);
 }
 int nw_supplicant_set_external_pmk(void *context, const uint8_t *bssid, const uint8_t *pmk, size_t pmk_len)
 {
   struct wpa_supplicant *supplicant = context;
   if (!supplicant || !supplicant->wpa || !bssid || !pmk || pmk_len != 32) return -1;
-  wpa_sm_set_eapol(supplicant->wpa, NULL);
+  if (supplicant->eapol) {
+    wpa_sm_set_eapol(supplicant->wpa, supplicant->eapol);
+    eapol_sm_notify_portValid(supplicant->eapol, false);
+    eapol_sm_notify_portControl(supplicant->eapol, Auto);
+    eapol_sm_notify_portEnabled(supplicant->eapol, true);
+    eapol_sm_notify_eap_success(supplicant->eapol, true);
+  }
   wpa_sm_set_pmk(supplicant->wpa, pmk, pmk_len, NULL, bssid);
-  if (supplicant->eapol) eapol_sm_notify_eap_success(supplicant->eapol, true);
   wpa_supplicant_req_auth_timeout(supplicant, 15, 0);
   return 0;
 }

@@ -329,6 +329,9 @@ static int sheng_set_key(void *priv, struct wpa_driver_set_key_params *parameter
 }
 static int sheng_port(void *priv, int authorized)
 {
+  struct sheng_driver *driver = priv;
+  if (driver && driver->external_eap && authorized && !driver->external_pmk_set)
+    return 0;
   return sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
 }
 static int sheng_operstate(void *priv, int state)

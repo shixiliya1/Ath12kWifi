@@ -50,6 +50,7 @@ static struct ui_request ui;
 static struct ui_request queued_scan;
 static struct { bool pending; u8 bssid[ETH_ALEN]; u8 pmk[32]; } pmk_req;
 static bool active_join_external_eap;
+static bool external_pmk_delivered;
 static struct { bool pending, enabled; unsigned revision; } radio;
 static u64 scan_deadline;
 static bool scan_waiting, active_scan_unscoped;
@@ -365,6 +366,7 @@ static void clear_connection(unsigned state) {
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
   active_join_external_eap = false;
+  external_pmk_delivered = false;
   memzero_explicit(&pmk_req, sizeof(pmk_req));
   sta_interactive_until_ms = 0;
   sta_high_throughput_until_ms = 0;
@@ -433,6 +435,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_SET_PORT:
     if (result && status.state != NW_STA_UP) {
+      if (active_join_external_eap && !external_pmk_delivered) break;
       join_waiting = false;
       status.state = NW_STA_UP; status.result = NW_RES_OK;
       sync_p2p_coex_locked();
@@ -496,7 +499,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
 int nw_mainline_init(void) {
   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false; teardown_active = false;
   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
-  memzero_explicit(&pmk_req, sizeof(pmk_req)); active_join_external_eap = false;
+  memzero_explicit(&pmk_req, sizeof(pmk_req)); active_join_external_eap = false; external_pmk_delivered = false;
   bss_count = rx_drops = 0; scan_ack_pending = false;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true;
   scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
@@ -590,6 +593,7 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
   active_join_external_eap = false;
+  external_pmk_delivered = false;
   join_waiting = true; join_deadline = lx_now_ms() + 30000;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
   lx_shared_spin_unlock(&boundary_lock); return 0;
@@ -616,6 +620,7 @@ int nw_wifi_connect_enterprise(const u8 *ssid, size_t length, const u8 *address,
   }
   clear_connection(NW_STA_AUTH); status.ssid_len = (u8)length; memcpy(status.ssid, ssid, length); epoch++;
   active_join_external_eap = true;
+  external_pmk_delivered = false;
   join_waiting = true; join_deadline = lx_now_ms() + 30000;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
   lx_shared_spin_unlock(&boundary_lock); return 0;
@@ -909,8 +914,13 @@ static void transmit(void) {
             u16 eth_type = get_unaligned_be16(buf + 12);
             /* Split-plane TX: route non-EAPOL-Key frames from eapolclient over control port. */
             if (is_eapol_ethertype(eth_type) && buf[ETH_HLEN + 1] != 3) {
-              (void)nw_cfg80211_tx_eapol_bsd(buf, eth_type, buf + ETH_HLEN, item.length - ETH_HLEN,
-                                             st_state != NW_STA_UP);
+              int erc = nw_cfg80211_tx_eapol_bsd(buf, eth_type, buf + ETH_HLEN, item.length - ETH_HLEN,
+                                                 st_state != NW_STA_UP);
+              static unsigned eapol_tx_logged;
+              if (eapol_tx_logged++ < 16)
+                lx_log(6, "wifi: eapol tx type=%u len=%u no_enc=%d rc=%d",
+                       (unsigned)buf[ETH_HLEN + 1], (unsigned)(item.length - ETH_HLEN),
+                       st_state != NW_STA_UP ? 1 : 0, erc);
             }
           }
           memzero_explicit(buf, item.length);
@@ -1016,11 +1026,18 @@ void nw_mainline_run(void) {
   lx_shared_spin_unlock(&boundary_lock);
   if (pmk_pending) {
     u8 pbuf[128]; struct nw_control_builder pb;
+    int prc = -EINVAL;
     if (!nw_cfg80211_event_begin(&pb, pbuf, sizeof(pbuf), NW_CONTROL_SET_PMK, 0) &&
         !nw_control_put(&pb, NW_CONTROL_ATTR_BSSID, pmk_bssid, ETH_ALEN) &&
         !nw_control_put(&pb, NW_CONTROL_ATTR_PMK, pmk_bytes, sizeof(pmk_bytes))) {
-      (void)nw_cfg80211_event_send(&pb);
+      prc = nw_cfg80211_event_send(&pb);
+      if (!prc) {
+        lx_shared_spin_lock(&boundary_lock);
+        if (active_join_external_eap) external_pmk_delivered = true;
+        lx_shared_spin_unlock(&boundary_lock);
+      }
     }
+    lx_log(6, "wifi: external PMK delivered (rc=%d)", prc);
     memzero_explicit(pbuf, sizeof(pbuf));
     memzero_explicit(pmk_bytes, sizeof(pmk_bytes));
   }

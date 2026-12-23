@@ -28,8 +28,10 @@ int nw_cfg80211_tx_eapol_bsd(const u8 *dst, u16 proto_host, const u8 *payload, s
   rtnl_lock();
   wiphy_lock(&rdev->wiphy);
   if (primary->ieee80211_ptr->connected && rdev->ops->tx_control_port) {
+    const u8 *target = (is_multicast_ether_addr(dst) || is_zero_ether_addr(dst))
+      ? primary->ieee80211_ptr->u.client.connected_addr : dst;
     u64 cookie = 0;
-    result = rdev_tx_control_port(rdev, primary, payload, len, dst, cpu_to_be16(proto_host), no_encrypt, -1, &cookie);
+    result = rdev_tx_control_port(rdev, primary, payload, len, target, cpu_to_be16(proto_host), no_encrypt, -1, &cookie);
   } else if (primary->ieee80211_ptr->connected) {
     result = -EOPNOTSUPP;
   }

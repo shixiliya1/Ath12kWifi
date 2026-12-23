@@ -2244,6 +2244,9 @@ int main(void) {
     assert(!nw_control_decode(ebuf, eb.length, &eview));
     event(NW_CONTROL_ASSOC_RESULT, 0, &eview);
     assert(status.state == NW_STA_KEYS && ent_assoc_calls == 1);
+    /* Premature SET_PORT(1) before PMK delivery MUST NOT open NW_STA_UP. */
+    event(NW_CONTROL_SET_PORT, 1, &eview);
+    assert(status.state == NW_STA_KEYS);
     /* Non-EAPOL IPv4 frame MUST remain blocked in NW_STA_KEYS. */
     u8 ipv4[60] = {0}; ipv4[12] = 0x08; ipv4[13] = 0x00;
     assert(nw_wifi_tx(ipv4, sizeof(ipv4)) == -ENOBUFS);
@@ -2254,8 +2257,12 @@ int main(void) {
     u8 pmk[32]; memset(pmk, 0x5a, sizeof(pmk));
     assert(nw_wifi_set_pmk(ent_bssid, pmk, 31) == -EINVAL);
     assert(!nw_wifi_set_pmk(ent_bssid, pmk, 32) && pmk_req.pending);
+    /* Once external PMK is delivered, SET_PORT(1) opens NW_STA_UP. */
+    external_pmk_delivered = true;
+    event(NW_CONTROL_SET_PORT, 1, &eview);
+    assert(status.state == NW_STA_UP);
     nw_wifi_disconnect();
-    assert(!active_join_external_eap && !pmk_req.pending);
+    assert(!active_join_external_eap && !external_pmk_delivered && !pmk_req.pending);
     nw_mainline_poll(); for (unsigned i = 0; i < 8; i++) lx_pump();
     nw_wifi_set_events(NULL);
   }
